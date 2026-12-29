@@ -11,6 +11,20 @@ const registerServiceWorker = async () => {
       } else if (registration.active) {
         console.log('Service worker active');
       }
+      if ('periodicSync' in registration) {
+        try {
+          const { periodicSync } = await navigator.serviceWorker.ready;
+          const tag = 'currency-rates';
+          if (!(await periodicSync.getTags()).includes(tag)) {
+            await periodicSync.register(tag, {
+              minInterval: 24 * 60 * 60 * 1000,
+            });
+          }
+        } catch (error) {
+          // Some browsers only grant periodic sync to installed, regularly used apps.
+          console.debug('Periodic currency updates unavailable', error);
+        }
+      }
     } catch (error) {
       console.error(`Registration failed with ${error}`);
     }

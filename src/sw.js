@@ -1,9 +1,50 @@
 const version = 'RELEASE_VERSION';
+const ratesRequest = new Request('/currency-rates.json');
+const ratesTag = 'currency-rates';
 
 const putInCache = async (request, response) => {
   if (request.method === 'GET' && response.ok && !response.redirected) {
     const cache = await caches.open(version);
     await cache.put(request, response);
+  }
+};
+
+const fetchRates = async (signal) => {
+  const response = await fetch(ratesRequest, { cache: 'no-cache', signal });
+  if (response.status !== 200 || response.redirected) {
+    throw new Error('Failed to fetch currency rates');
+  }
+  // A successful HTML error page or an empty feed must not replace offline data.
+  const rates = await response.clone().json();
+  const eur = typeof rates?.EUR === 'string' ? Number(rates.EUR) : rates?.EUR;
+  if (!Number.isFinite(eur) || eur <= 0) {
+    throw new Error('Invalid currency rates');
+  }
+  return response;
+};
+
+const syncRates = (event) => {
+  if (event.tag === ratesTag) {
+    // Let the browser retry failed syncs. A cached fallback is not a refresh.
+    event.waitUntil(
+      fetchRates(AbortSignal.timeout(5000)).then((response) =>
+        putInCache(ratesRequest, response),
+      ),
+    );
+  }
+};
+
+self.addEventListener('sync', syncRates);
+self.addEventListener('periodicsync', syncRates);
+
+const retryRatesWhenOnline = async () => {
+  try {
+    const { sync } = self.registration;
+    if (sync && !(await sync.getTags()).includes(ratesTag)) {
+      await sync.register(ratesTag);
+    }
+  } catch (error) {
+    console.debug('Background currency updates unavailable', error);
   }
 };
 
@@ -50,7 +91,8 @@ const requestAcceptsCache = (request) => {
   return ['default', 'force-cache'].includes(request.cache);
 };
 
-const cacheFirst = async ({ request }) => {
+const cacheFirst = async (event) => {
+  const { request } = event;
   // First try to get the resource from the cache
   const cache = await caches.open(version);
   const cachedResponse = await cache.match(request, { ignoreSearch: true });
@@ -68,33 +110,29 @@ const cacheFirst = async ({ request }) => {
     return cachedResponse;
   }
 
-  // If browser is offline, then only serve cache or throw error
-  if (!self.navigator.onLine) {
+  const isRates = request.method === 'GET' && request.url === ratesRequest.url;
+  const fallback = (error) => {
+    if (isRates) {
+      event.waitUntil(retryRatesWhenOnline());
+    }
     if (cachedResponse) {
-      console.debug('Browser is offline, falling back to cache', context);
+      console.debug('Falling back to cache', context);
       return cachedResponse;
     }
-    throw new Error('Browser is offline');
+    throw error;
+  };
+  if (!self.navigator.onLine) {
+    return fallback(new Error('Browser is offline'));
   }
 
-  return await fetch(request, {
-    signal: AbortSignal.timeout(!cachedResponse ? 5000 : 1000),
-  })
+  const signal = AbortSignal.timeout(!cachedResponse ? 5000 : 1000);
+  return (isRates ? fetchRates(signal) : fetch(request, { signal }))
     .then((response) => {
       console.debug('Fetching resource over network', context);
-      putInCache(request, response.clone());
+      event.waitUntil(putInCache(request, response.clone()));
       return response;
     })
-    .catch((error) => {
-      if (cachedResponse) {
-        console.debug(
-          'Failed fetching from network, falling back to cache',
-          context,
-        );
-        return cachedResponse;
-      }
-      throw error;
-    });
+    .catch(fallback);
 };
 
 const clearCaches = async () => {
@@ -120,7 +158,7 @@ self.addEventListener('install', (event) => {
         .then((cache) =>
           cache.addAll([
             '/',
-            '/currency-rates.json',
+            ratesRequest,
             '/error.html',
             '/assets/css/app-shell.css',
             '/assets/js/main.js',
@@ -139,9 +177,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('fetch', (event) => {
   console.debug('Service worker intercepting request', event.request);
   event.respondWith(
-    cacheFirst({
-      request: event.request,
-    }).catch(async (e) => {
+    cacheFirst(event).catch(async (e) => {
       console.warn('Something went really wrong', { error: e });
       const cache = await self.caches.open(version);
       const cachedErrorPage = await cache.match('/error.html', {

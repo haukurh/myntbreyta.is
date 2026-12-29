@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## In progress
 
+### Added
+
+- Refresh cached currency rates in the background on supported browsers. Retry
+  failed rate requests when connectivity returns.
+
 ### Changed
 
 - Use history.replaceState instead pushState for URL hash update
